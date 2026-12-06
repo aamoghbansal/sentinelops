@@ -1,6 +1,8 @@
+import io
 import logging
 import sys
 import uuid
+import zipfile
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -8,6 +10,7 @@ from typing import Annotated
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Response, status
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import StreamingResponse
 from sklearn.datasets import load_iris
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -21,7 +24,7 @@ from app.config import settings
 from app.copilot_router import router as copilot_router
 from app.db import Base, SessionLocal, engine, get_session
 from app.migrate import apply_sqlite_migrations
-from app.models import ActivityEvent, AgentCredential, MonitoringWindow, Project
+from app.models import ActivityEvent, AgentCredential, ModelVersion, MonitoringWindow, Project
 from app.schemas import (
     AgentModelCheckPayload,
     AgentScanPayload,
@@ -30,8 +33,11 @@ from app.schemas import (
     ModelCreate,
     ModelDetail,
     ModelSummary,
+    ModelVersionOut,
     MonitoringPayload,
     ProjectCreate,
+    VersionDeployPayload,
+    VersionRegisterPayload,
 )
 from app.security import digest_token, mint_agent_token, token_matches
 from app.services.drift import compute_drift, drift_detected
@@ -651,6 +657,222 @@ def agent_model_monitoring(
     )
     session.commit()
     return {"id": window.id, "health": health, "overall_drift_status": payload.overall_drift_status.upper()}
+
+
+def version_out(version: ModelVersion, project: Project) -> ModelVersionOut:
+    return ModelVersionOut(
+        id=version.id,
+        version_id=version.version_label,
+        model_id=project.model_id,
+        model_name=project.name,
+        artifact_hash=version.artifact_hash,
+        training_reason=version.training_reason,
+        deployment_status=version.deployment_status,
+        traffic_share=version.traffic_share,
+        metrics=version.metrics_json,
+        created_at=version.created_at,
+    )
+
+
+def get_version_by_label(session: Session, project: Project, version_label: str) -> ModelVersion:
+    version = session.scalar(
+        select(ModelVersion).where(
+            ModelVersion.project_id == project.id,
+            ModelVersion.version_label == version_label,
+        )
+    )
+    if not version:
+        raise HTTPException(404, "Model version not found")
+    return version
+
+
+@app.get("/models/{model_id}/versions", response_model=list[ModelVersionOut])
+def list_model_versions(model_id: str, session: DbSession):
+    project = get_project_by_model_id(session, model_id)
+    versions = session.scalars(
+        select(ModelVersion).where(ModelVersion.project_id == project.id).order_by(ModelVersion.id.desc())
+    ).all()
+    return [version_out(v, project) for v in versions]
+
+
+@app.post("/models/{model_id}/versions", response_model=ModelVersionOut, status_code=201)
+def register_model_version(model_id: str, payload: VersionRegisterPayload, session: DbSession):
+    project = get_project_by_model_id(session, model_id)
+    next_index = len(project.versions) + 1
+    version = ModelVersion(
+        project_id=project.id,
+        version_label=f"v{next_index}",
+        artifact_hash=payload.artifact_hash or uuid.uuid4().hex[:16],
+        training_reason=payload.training_reason,
+        deployment_status="STAGED",
+        traffic_share=0,
+        metrics_json=payload.metrics,
+    )
+    session.add(version)
+    session.add(
+        ActivityEvent(
+            project_id=project.id,
+            kind="version.registered",
+            message=f"Registered model version {version.version_label}: {payload.training_reason}",
+        )
+    )
+    session.commit()
+    session.refresh(version)
+    return version_out(version, project)
+
+
+@app.post("/models/{model_id}/versions/{version_label}/deploy", response_model=ModelVersionOut)
+def deploy_model_version(model_id: str, version_label: str, payload: VersionDeployPayload, session: DbSession):
+    project = get_project_by_model_id(session, model_id)
+    version = get_version_by_label(session, project, version_label)
+    version.deployment_status = "CANARY" if payload.strategy == "CANARY" else "ACTIVE"
+    version.traffic_share = 10 if payload.strategy == "CANARY" else 100
+    if payload.strategy == "DIRECT":
+        for other in project.versions:
+            if other.id != version.id and other.deployment_status == "ACTIVE":
+                other.deployment_status = "ROLLED_BACK"
+                other.traffic_share = 0
+    session.add(
+        ActivityEvent(
+            project_id=project.id,
+            kind="version.deployed",
+            message=f"Deployed version {version.version_label} ({payload.strategy}).",
+        )
+    )
+    session.commit()
+    session.refresh(version)
+    return version_out(version, project)
+
+
+@app.post("/models/{model_id}/versions/{version_label}/rollback", response_model=ModelVersionOut)
+def rollback_model_version(model_id: str, version_label: str, session: DbSession):
+    project = get_project_by_model_id(session, model_id)
+    version = get_version_by_label(session, project, version_label)
+    version.deployment_status = "ROLLED_BACK"
+    version.traffic_share = 0
+    session.add(
+        ActivityEvent(
+            project_id=project.id,
+            kind="version.rolled_back",
+            message=f"Rolled back version {version.version_label}.",
+        )
+    )
+    session.commit()
+    session.refresh(version)
+    return version_out(version, project)
+
+
+@app.post("/models/{model_id}/retrain/trigger", response_model=ModelDetail)
+def trigger_model_retrain(model_id: str, session: DbSession):
+    project = get_project_by_model_id(session, model_id)
+    if project.check_requested_at:
+        raise HTTPException(409, "An Agent job is already pending for this model.")
+    project.check_requested_at = datetime.now(timezone.utc)
+    project.metadata_json = {**project.metadata_json, "pending_agent_action": "retrain_model"}
+    project.status = "CONNECTED" if project.agent_connected_at else project.status
+    session.add(
+        ActivityEvent(
+            project_id=project.id,
+            kind="retrain.requested",
+            message="UI requested a local Agent retraining run.",
+        )
+    )
+    session.commit()
+    session.refresh(project)
+    return model_detail(project)
+
+
+@app.post("/agent/models/{model_id}/retrain", response_model=ModelVersionOut)
+def agent_model_retrain(
+    model_id: str,
+    payload: VersionRegisterPayload,
+    session: DbSession,
+    _: AgentCredential = Depends(require_agent_for_model),
+):
+    project = get_project_by_model_id(session, model_id)
+    if project.metadata_json.get("pending_agent_action") != "retrain_model":
+        raise HTTPException(409, "Retraining was cancelled or is no longer pending.")
+    next_index = len(project.versions) + 1
+    version = ModelVersion(
+        project_id=project.id,
+        version_label=f"v{next_index}",
+        artifact_hash=payload.artifact_hash or uuid.uuid4().hex[:16],
+        training_reason=payload.training_reason or "Retrained via website",
+        deployment_status="STAGED",
+        traffic_share=0,
+        metrics_json=payload.metrics,
+    )
+    session.add(version)
+    project.check_requested_at = None
+    project.metadata_json = {k: v for k, v in project.metadata_json.items() if k != "pending_agent_action"}
+    project.status = "READY"
+    session.add(
+        ActivityEvent(
+            project_id=project.id,
+            kind="retrain.completed",
+            message=f"Agent completed retraining: new version {version.version_label}.",
+            details_json=payload.metrics,
+        )
+    )
+    session.commit()
+    session.refresh(version)
+    return version_out(version, project)
+
+
+@app.get("/models/{model_id}/agent-files")
+def download_agent_files(model_id: str, session: DbSession, token: str = "", api_url: str = ""):
+    project = get_project_by_model_id(session, model_id)
+    if not token:
+        raise HTTPException(
+            400, "Pass the Agent token as ?token=... (shown once after creating/rotating a credential)."
+        )
+
+    env_contents = (
+        f"SENTINELOPS_API_URL={api_url}\n"
+        f"SENTINELOPS_MODEL_ID={project.model_id}\n"
+        f"SENTINELOPS_AGENT_TOKEN={token}\n"
+    )
+    run_sh = (
+        "#!/usr/bin/env bash\n"
+        "set -e\n"
+        "SCRIPT_DIR=\"$(cd \"$(dirname \"${BASH_SOURCE[0]}\")\" && pwd)\"\n"
+        "set -a\n"
+        ". \"$SCRIPT_DIR/.env\"\n"
+        "set +a\n"
+        "sentinelops-agent serve --api-url \"$SENTINELOPS_API_URL\" --model-id \"$SENTINELOPS_MODEL_ID\" "
+        "--token \"$SENTINELOPS_AGENT_TOKEN\"\n"
+    )
+    run_bat = (
+        "@echo off\r\n"
+        "for /f \"usebackq tokens=1,2 delims==\" %%A in (\"%~dp0.env\") do set %%A=%%B\r\n"
+        "sentinelops-agent serve --api-url %SENTINELOPS_API_URL% --model-id %SENTINELOPS_MODEL_ID% "
+        "--token %SENTINELOPS_AGENT_TOKEN%\r\n"
+    )
+    readme = (
+        f"SentinelOps Agent files for model: {project.name} ({project.model_id})\n\n"
+        "1. Install the agent once (if you haven't already): pip install sentinelops-agent\n"
+        "2. Keep this folder's files together (.env + run script).\n"
+        "3. Start it:\n"
+        "   - macOS/Linux: bash run_agent.sh\n"
+        "   - Windows:     run_agent.bat\n\n"
+        "This token is a secret credential for this model. Do not share this folder or commit it "
+        "to version control. If it leaks, rotate the credential from the dashboard.\n"
+    )
+
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr(".env", env_contents)
+        zf.writestr("run_agent.sh", run_sh)
+        zf.writestr("run_agent.bat", run_bat)
+        zf.writestr("README.txt", readme)
+    buffer.seek(0)
+
+    filename = f"sentinelops-agent-{project.model_id[:8]}.zip"
+    return StreamingResponse(
+        buffer,
+        media_type="application/zip",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
 
 
 @app.get("/projects")
