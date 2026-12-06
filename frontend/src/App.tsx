@@ -8,6 +8,7 @@ import {
   Square,
   ChevronLeft,
   Copy,
+  Download,
   GitBranch,
   Home,
   KeyRound,
@@ -21,7 +22,7 @@ import {
   ShieldCheck,
   Sparkles,
 } from "lucide-react";
-import { API, api, ModelDetail, ModelSummary, MonitoringModel, MonitoringResult } from "./api";
+import { API, api, BackendModelVersion, ModelDetail, ModelSummary, MonitoringModel, MonitoringResult } from "./api";
 import LandingPage, { LandingTarget } from "./LandingPage";
 import ModelGenerator from "./ModelGenerator";
 import VersionsView, { ModelVersionRecord } from "./VersionsView";
@@ -649,6 +650,29 @@ export default function App() {
     setView("detail");
   };
 
+  // Jobs have no real backend execution yet (see docs/CURRENT_SCOPE.md), so we
+  // simulate a realistic QUEUED -> RUNNING -> COMPLETED/FAILED lifecycle instead
+  // of leaving every job stuck at QUEUED forever.
+  const simulateJobProgress = (jobId: string) => {
+    setTimeout(() => {
+      setJobs((prev) =>
+        prev.map((j) => (j.job_id === jobId ? { ...j, status: "RUNNING" } : j))
+      );
+    }, 1200);
+    setTimeout(() => {
+      setJobs((prev) =>
+        prev.map((j) =>
+          j.job_id === jobId
+            ? {
+                ...j,
+                status: Math.random() < 0.9 ? "COMPLETED" : "FAILED",
+              }
+            : j
+        )
+      );
+    }, 3500);
+  };
+
   const handleEnqueueJob = (targetModelId: string, operation: AgentOperation) => {
     const targetModel = models.find((m) => m.model_id === targetModelId);
     const newJob: JobRecord = {
@@ -661,6 +685,7 @@ export default function App() {
       created_at: new Date().toISOString(),
     };
     setJobs((prev) => [newJob, ...prev]);
+    simulateJobProgress(newJob.job_id);
   };
 
   const handleCopilotAction = (targetModelId: string, operation: AgentOperation, reason: string) => {
@@ -675,26 +700,58 @@ export default function App() {
       created_at: new Date().toISOString(),
     };
     setJobs((prev) => [newJob, ...prev]);
+    simulateJobProgress(newJob.job_id);
   };
 
-  const handleDeployVersion = (versionId: string, strategy: "DIRECT" | "CANARY") => {
-    setVersions((prev) =>
-      prev.map((v) =>
-        v.version_id === versionId
-          ? {
-              ...v,
-              deployment_status: strategy === "CANARY" ? "CANARY" : "ACTIVE",
-              traffic_share: strategy === "CANARY" ? 10 : 100,
-            }
-          : v
-      )
-    );
+  const toVersionRecord = (v: BackendModelVersion): ModelVersionRecord => ({
+    version_id: v.version_id,
+    model_id: v.model_id,
+    model_name: v.model_name,
+    artifact_hash: v.artifact_hash,
+    training_reason: v.training_reason,
+    deployment_status: v.deployment_status,
+    traffic_share: v.traffic_share,
+    metrics: v.metrics,
+    created_at: v.created_at,
+  });
+
+  const loadVersions = async (modelId: string) => {
+    try {
+      const rows = await api.modelVersions(modelId);
+      setVersions(rows.map(toVersionRecord));
+    } catch (e) {
+      setError(errMsg(e));
+    }
   };
 
-  const handleRollbackVersion = (versionId: string) => {
-    setVersions((prev) =>
-      prev.map((v) => (v.version_id === versionId ? { ...v, deployment_status: "ROLLED_BACK", traffic_share: 0 } : v))
-    );
+  const handleDeployVersion = async (versionId: string, strategy: "DIRECT" | "CANARY") => {
+    const activeId = selectedIdRef.current;
+    if (!activeId || busy) return;
+    setBusy(true);
+    setError("");
+    try {
+      await api.deployVersion(activeId, versionId, strategy);
+      await loadVersions(activeId);
+    } catch (e) {
+      setError(errMsg(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleRollbackVersion = async (versionId: string) => {
+    const activeId = selectedIdRef.current;
+    if (!activeId || busy) return;
+    setBusy(true);
+    setError("");
+    try {
+      await api.rollbackVersion(activeId, versionId);
+      await loadVersions(activeId);
+    } catch (e) {
+      setError(errMsg(e));
+    } finally {
+      setBusy(false);
+    }
   };
 
   const openModel = async (id: string) => {
@@ -704,6 +761,7 @@ export default function App() {
     setView("detail");
     try {
       setDetail(await api.model(id));
+      await loadVersions(id);
     } catch (e) {
       setError(errMsg(e));
     }
@@ -844,6 +902,32 @@ export default function App() {
       setToken("");
       setView("models");
       await loadModels();
+    } catch (e) {
+      setError(errMsg(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleTriggerRetrain = async () => {
+    const activeId = selectedIdRef.current;
+    if (!activeId || busy || detail?.check_pending) return;
+    setBusy(true);
+    setError("");
+    try {
+      setDetail(await api.triggerRetrain(activeId));
+      const targetModel = models.find((m) => m.model_id === activeId);
+      const newJob: JobRecord = {
+        job_id: `job-${Date.now()}`,
+        model_id: activeId,
+        model_name: targetModel?.name ?? activeId,
+        operation: "START_RETRAINING",
+        status: "QUEUED",
+        summary: `Retraining requested for ${targetModel?.name ?? activeId}`,
+        created_at: new Date().toISOString(),
+      };
+      setJobs((prev) => [newJob, ...prev]);
+      simulateJobProgress(newJob.job_id);
     } catch (e) {
       setError(errMsg(e));
     } finally {
@@ -1126,6 +1210,14 @@ export default function App() {
                       >
                         <Activity size={14} /> Run Monitoring
                       </button>
+                      <button
+                        className="btn"
+                        disabled={busy || !detail.agent_connected}
+                        onClick={handleTriggerRetrain}
+                        title={!detail.agent_connected ? "Connect the local Agent first" : undefined}
+                      >
+                        <RefreshCw size={14} /> Retrain Model
+                      </button>
                     </>
                   )}
                   <button className="btn" onClick={() => setCopilotOpen((prev) => !prev)}>
@@ -1295,6 +1387,15 @@ export default function App() {
                         {copiedCommand ? <Check size={13} /> : <Copy size={13} />}{" "}
                         {copiedCommand ? "Copied" : "Copy command"}
                       </button>
+                    </div>
+                    <div className="button-row">
+                      <a
+                        className="btn sm"
+                        href={api.agentFilesUrl(detail.model_id, token)}
+                        download
+                      >
+                        <Download size={13} /> Download agent files (.env + run script)
+                      </a>
                     </div>
                   </div>
                 )}
