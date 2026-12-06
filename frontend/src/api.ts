@@ -62,6 +62,19 @@ export type MonitoringModel = {
   monitoring: MonitoringResult | null;
 };
 
+export type BackendModelVersion = {
+  id: number;
+  version_id: string;
+  model_id: string;
+  model_name: string;
+  artifact_hash: string;
+  training_reason: string;
+  deployment_status: "STAGED" | "ACTIVE" | "CANARY" | "ROLLED_BACK";
+  traffic_share: number;
+  metrics: Record<string, number | undefined>;
+  created_at: string;
+};
+
 export type Project = {
   id: number;
   model_id: string;
@@ -143,6 +156,23 @@ export const api = {
     request(`/models/${modelId}/monitoring/trigger`, { method: "POST" }),
   cancelJob: (modelId: string): Promise<ModelDetail> =>
     request(`/models/${modelId}/checks/cancel`, { method: "POST" }),
+  modelVersions: (modelId: string): Promise<BackendModelVersion[]> =>
+    request(`/models/${modelId}/versions`),
+  deployVersion: (
+    modelId: string,
+    versionId: string,
+    strategy: "DIRECT" | "CANARY"
+  ): Promise<BackendModelVersion> =>
+    request(`/models/${modelId}/versions/${versionId}/deploy`, {
+      method: "POST",
+      body: JSON.stringify({ strategy }),
+    }),
+  rollbackVersion: (modelId: string, versionId: string): Promise<BackendModelVersion> =>
+    request(`/models/${modelId}/versions/${versionId}/rollback`, { method: "POST" }),
+  triggerRetrain: (modelId: string): Promise<ModelDetail> =>
+    request(`/models/${modelId}/retrain/trigger`, { method: "POST" }),
+  agentFilesUrl: (modelId: string, token: string): string =>
+    `${API}/models/${modelId}/agent-files?token=${encodeURIComponent(token)}&api_url=${encodeURIComponent(API)}`,
   deleteModel: (modelId: string): Promise<{ model_id: string; deleted: boolean }> =>
     request(`/models/${modelId}`, { method: "DELETE" }),
   modelCredential: (
