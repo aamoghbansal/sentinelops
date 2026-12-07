@@ -78,7 +78,6 @@ function parseUtcDate(value: unknown): Date | null {
   if (typeof value !== "string") return null;
   const trimmed = value.trim();
   if (!trimmed) return null;
-  // SQLite / naive ISO datetimes omit timezone info; interpret them as UTC rather than local time.
   const hasZone = /(?:Z|[+-]\d{2}:?\d{2})$/i.test(trimmed);
   const isoCandidate = /^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}/.test(trimmed)
     ? `${trimmed.replace(" ", "T")}${hasZone ? "" : "Z"}`
@@ -141,6 +140,12 @@ type DriftMetricKey = "psi" | "ks_stat" | "kl_divergence";
 
 type FeatureDriftEntry = NonNullable<NonNullable<MonitoringResult["drift"]>["features"]>[string];
 
+type DriftChartRow = {
+  name: string;
+  value: number;
+  status?: string;
+};
+
 function FeatureDriftChart({ features }: { features: [string, FeatureDriftEntry][] }) {
   const [metricKey, setMetricKey] = useState<DriftMetricKey>("psi");
 
@@ -150,13 +155,14 @@ function FeatureDriftChart({ features }: { features: [string, FeatureDriftEntry]
     return typeof v.ks?.statistic === "number" ? v.ks.statistic : null;
   };
 
-  const rows = features
-    .map(([name, val]) => ({ name, value: getVal(val), status: val.status }))
-    .filter((item): item is { name: string; value: number; status: string | undefined } => item.value !== null);
+  const rows: DriftChartRow[] = features.flatMap(([name, val]) => {
+    const num = getVal(val);
+    return num !== null ? [{ name, value: num, status: val.status }] : [];
+  });
 
   if (!rows.length) return null;
 
-  const threshold = metricKey === "psi" ? 0.2 : null;
+  const threshold: number | null = metricKey === "psi" ? 0.2 : null;
   const maxVal = Math.max(...rows.map((r) => r.value), threshold ?? 0, 0.25) * 1.15;
   const chartW = 640;
   const rowH = 30;
