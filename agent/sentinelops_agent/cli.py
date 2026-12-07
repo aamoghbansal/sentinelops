@@ -10,6 +10,7 @@ import joblib
 
 from sentinelops_agent.model_check import _resolve_model_path, run_model_check
 from sentinelops_agent.monitoring import data_quality, drift_report, monitoring_report
+from sentinelops_agent.retrain import run_local_retrain
 from sentinelops_agent.scanner import scan_project, discover_monitoring_inputs
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s [agent] %(message)s")
@@ -115,6 +116,16 @@ def run_auto_monitoring_and_submit(api_url: str, model_id: str, token: str, mode
         logger.error("Automatic monitoring failed: %s", exc)
         raise SystemExit(1) from exc
 
+def run_local_retrain_and_submit(api_url: str, model_id: str, token: str, model_path: str) -> dict:
+    try:
+        payload = run_local_retrain(model_id=model_id, model_path=model_path)
+        logger.info("Retraining complete model_id=%s reason=%s", model_id, payload["training_reason"])
+        return post(api_url, f"/agent/models/{model_id}/retrain", token, payload)
+    except Exception as exc:
+        logger.error("Retraining failed: %s", exc)
+        raise SystemExit(1) from exc
+
+
 def serve_loop(api_url: str, model_id: str, token: str, interval: float) -> None:
     logger.info("Agent serve started model_id=%s interval=%ss", model_id, interval)
     while True:
@@ -131,6 +142,13 @@ def serve_loop(api_url: str, model_id: str, token: str, interval: float) -> None
                 )
             elif work.get("action") == "monitor_model":
                 run_auto_monitoring_and_submit(
+                    api_url,
+                    model_id,
+                    token,
+                    model_path=work.get("local_model_path"),
+                )
+            elif work.get("action") == "retrain_model":
+                run_local_retrain_and_submit(
                     api_url,
                     model_id,
                     token,
@@ -181,6 +199,12 @@ def main():
     monitor_model.add_argument("--current", required=True)
     monitor_model.add_argument("--label-column", help="Optional ground-truth label column in the current CSV")
 
+    retrain_model = subs.add_parser("retrain-model", help="Retrain a registered model locally and upload the result")
+    retrain_model.add_argument("--api-url", default="http://localhost:8000")
+    retrain_model.add_argument("--model-id", required=True)
+    retrain_model.add_argument("--token", required=True)
+    retrain_model.add_argument("--model-path")
+
     args = parser.parse_args()
 
     if args.command == "check":
@@ -219,6 +243,16 @@ def main():
             model = None
         payload = monitoring_report(reference, current, model, args.label_column)
         post(args.api_url, f"/agent/models/{args.model_id}/monitoring", args.token, payload)
+        return
+
+    if args.command == "retrain-model":
+        model_path = args.model_path
+        if not model_path:
+            config = get(args.api_url, f"/agent/models/{args.model_id}", args.token)
+            model_path = config.get("local_model_path")
+        if not model_path:
+            raise SystemExit("No local_model_path configured for this model.")
+        run_local_retrain_and_submit(args.api_url, args.model_id, args.token, model_path)
         return
 
     ref, cur = pd.read_csv(args.reference), pd.read_csv(args.current)
