@@ -121,7 +121,7 @@ type CheckResult = {
   received_at?: string;
 };
 
-/* ---------- small components ---------- */
+/* ---------- small components & graphs ---------- */
 
 function StatCard({ label, value, hint }: { label: string; value: number; hint: string }) {
   return (
@@ -135,6 +135,198 @@ function StatCard({ label, value, hint }: { label: string; value: number; hint: 
 
 function metric(value: unknown) {
   return typeof value === "number" ? value.toFixed(4) : "—";
+}
+
+type DriftMetricKey = "psi" | "ks_stat" | "kl_divergence";
+
+type FeatureDriftEntry = NonNullable<NonNullable<MonitoringResult["drift"]>["features"]>[string];
+
+function FeatureDriftChart({ features }: { features: [string, FeatureDriftEntry][] }) {
+  const [metricKey, setMetricKey] = useState<DriftMetricKey>("psi");
+
+  const getVal = (v: FeatureDriftEntry): number | null => {
+    if (metricKey === "psi") return typeof v.psi === "number" ? v.psi : null;
+    if (metricKey === "kl_divergence") return typeof v.kl_divergence === "number" ? v.kl_divergence : null;
+    return typeof v.ks?.statistic === "number" ? v.ks.statistic : null;
+  };
+
+  const rows = features
+    .map(([name, val]) => ({ name, value: getVal(val), status: val.status }))
+    .filter((item): item is { name: string; value: number; status: string | undefined } => item.value !== null);
+
+  if (!rows.length) return null;
+
+  const threshold = metricKey === "psi" ? 0.2 : null;
+  const maxVal = Math.max(...rows.map((r) => r.value), threshold ?? 0, 0.25) * 1.15;
+  const chartW = 640;
+  const rowH = 30;
+  const padTop = 14;
+  const padBottom = 18;
+  const labelW = 130;
+  const rightPad = 56;
+  const plotW = chartW - labelW - rightPad;
+  const chartH = padTop + padBottom + rows.length * rowH;
+
+  const barColor = (status?: string) => {
+    const s = (status ?? "").toUpperCase();
+    if (s === "CRITICAL" || s === "DRIFTED" || s === "FAILED") return "#dc2626";
+    if (s === "WARNING" || s === "DEGRADED") return "#d97706";
+    return "#16a34a";
+  };
+
+  return (
+    <div className="card" style={{ marginTop: "0.75rem" }}>
+      <div className="card-head">
+        <h2>Feature drift chart</h2>
+        <div className="button-row">
+          {(
+            [
+              ["psi", "PSI"],
+              ["ks_stat", "KS Stat"],
+              ["kl_divergence", "KL Div"],
+            ] as const
+          ).map(([key, label]) => (
+            <button
+              key={key}
+              type="button"
+              className={`btn sm ${metricKey === key ? "primary" : ""}`}
+              onClick={() => setMetricKey(key)}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+      </div>
+
+      <div style={{ width: "100%", overflowX: "auto" }}>
+        <svg viewBox={`0 0 ${chartW} ${chartH}`} style={{ width: "100%", height: "auto", display: "block" }}>
+          {threshold !== null && (
+            <line
+              x1={labelW + (threshold / maxVal) * plotW}
+              y1={padTop - 4}
+              x2={labelW + (threshold / maxVal) * plotW}
+              y2={chartH - padBottom + 4}
+              stroke="#d97706"
+              strokeDasharray="4 3"
+              strokeWidth={1.5}
+            />
+          )}
+          {rows.map((item, idx) => {
+            const y = padTop + idx * rowH;
+            const w = Math.max(2, (item.value / maxVal) * plotW);
+            return (
+              <g key={item.name}>
+                <text x={labelW - 8} y={y + 16} textAnchor="end" fontSize="11" fill="#334155">
+                  {item.name.length > 18 ? `${item.name.slice(0, 17)}…` : item.name}
+                </text>
+                <rect x={labelW} y={y + 5} width={plotW} height={16} rx={4} fill="#f1f5f9" />
+                <rect x={labelW} y={y + 5} width={w} height={16} rx={4} fill={barColor(item.status)} />
+                <text x={labelW + w + 6} y={y + 17} fontSize="11" fontWeight="600" fill="#0f172a">
+                  {item.value.toFixed(4)}
+                </text>
+              </g>
+            );
+          })}
+        </svg>
+      </div>
+      {threshold !== null && (
+        <p className="muted" style={{ marginTop: "0.35rem" }}>
+          Dashed amber line marks the {threshold.toFixed(2)} PSI warning threshold.
+        </p>
+      )}
+    </div>
+  );
+}
+
+function MonitoringHistoryChart({ history }: { history: MonitoringResult[] }) {
+  if (history.length < 2) return null;
+
+  const ordered = [...history].reverse().map((run, idx) => {
+    const psiValues = Object.values(run.drift?.features ?? {})
+      .map((f) => f.psi)
+      .filter((v): v is number => typeof v === "number");
+    const maxPsi = psiValues.length ? Math.max(...psiValues) : 0;
+    const f1 =
+      run.performance?.status === "AVAILABLE" && typeof run.performance.f1 === "number"
+        ? run.performance.f1
+        : null;
+    return {
+      idx,
+      label: formatTime(run.last_run),
+      maxPsi,
+      f1,
+    };
+  });
+
+  const w = 640;
+  const h = 210;
+  const padL = 44;
+  const padR = 44;
+  const padT = 20;
+  const padB = 28;
+  const plotW = w - padL - padR;
+  const plotH = h - padT - padB;
+  const maxPsiScale = Math.max(...ordered.map((d) => d.maxPsi), 0.25) * 1.15;
+
+  const xPos = (i: number) =>
+    ordered.length === 1 ? padL + plotW / 2 : padL + (i / (ordered.length - 1)) * plotW;
+  const yPsi = (v: number) => padT + plotH - (v / maxPsiScale) * plotH;
+  const yF1 = (v: number) => padT + plotH - Math.min(1, Math.max(0, v)) * plotH;
+
+  const psiPoints = ordered.map((d) => `${xPos(d.idx)},${yPsi(d.maxPsi)}`).join(" ");
+  const f1Points = ordered
+    .filter((d): d is typeof d & { f1: number } => d.f1 !== null)
+    .map((d) => `${xPos(d.idx)},${yF1(d.f1)}`)
+    .join(" ");
+
+  return (
+    <section className="card">
+      <div className="card-head">
+        <h2>Monitoring trend</h2>
+        <span className="muted">Max PSI (left axis) &amp; F1 when labels exist (right axis)</span>
+      </div>
+      <div style={{ width: "100%", overflowX: "auto" }}>
+        <svg viewBox={`0 0 ${w} ${h}`} style={{ width: "100%", height: "auto", display: "block" }}>
+          <line x1={padL} y1={padT + plotH} x2={w - padR} y2={padT + plotH} stroke="#cbd5e1" />
+          <line x1={padL} y1={padT} x2={padL} y2={padT + plotH} stroke="#cbd5e1" />
+          <line x1={w - padR} y1={padT} x2={w - padR} y2={padT + plotH} stroke="#cbd5e1" />
+
+          <polyline fill="none" stroke="#2563eb" strokeWidth={2.2} points={psiPoints} />
+          {ordered.map((d) => (
+            <circle key={`psi-${d.idx}`} cx={xPos(d.idx)} cy={yPsi(d.maxPsi)} r={3.5} fill="#2563eb">
+              <title>{`${d.label} — Max PSI: ${d.maxPsi.toFixed(4)}`}</title>
+            </circle>
+          ))}
+
+          {f1Points && (
+            <>
+              <polyline
+                fill="none"
+                stroke="#16a34a"
+                strokeWidth={2.2}
+                strokeDasharray="5 3"
+                points={f1Points}
+              />
+              {ordered
+                .filter((d): d is typeof d & { f1: number } => d.f1 !== null)
+                .map((d) => (
+                  <circle key={`f1-${d.idx}`} cx={xPos(d.idx)} cy={yF1(d.f1)} r={3.5} fill="#16a34a">
+                    <title>{`${d.label} — F1: ${d.f1.toFixed(4)}`}</title>
+                  </circle>
+                ))}
+            </>
+          )}
+
+          <text x={padL} y={h - 8} fontSize="10" fill="#64748b">
+            {ordered[0]?.label}
+          </text>
+          <text x={w - padR} y={h - 8} textAnchor="end" fontSize="10" fill="#64748b">
+            {ordered[ordered.length - 1]?.label}
+          </text>
+        </svg>
+      </div>
+    </section>
+  );
 }
 
 function MonitoringPanel({ monitoring }: { monitoring: MonitoringResult | null }) {
@@ -195,34 +387,37 @@ function MonitoringPanel({ monitoring }: { monitoring: MonitoringResult | null }
         <span className="muted">Drift is an input signal, not automatic model failure.</span>
       </div>
       {features.length ? (
-        <div className="table-wrap">
-          <table>
-            <thead>
-              <tr>
-                <th>Feature</th>
-                <th>PSI</th>
-                <th>KS statistic</th>
-                <th>KS p-value</th>
-                <th>KL divergence</th>
-                <th>Status</th>
-              </tr>
-            </thead>
-            <tbody>
-              {features.map(([name, value]) => (
-                <tr key={name}>
-                  <td className="strong">{name}</td>
-                  <td>{metric(value.psi)}</td>
-                  <td>{metric(value.ks?.statistic)}</td>
-                  <td>{metric(value.ks?.p_value)}</td>
-                  <td>{metric(value.kl_divergence)}</td>
-                  <td>
-                    <Badge status={value.status} />
-                  </td>
+        <>
+          <div className="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Feature</th>
+                  <th>PSI</th>
+                  <th>KS statistic</th>
+                  <th>KS p-value</th>
+                  <th>KL divergence</th>
+                  <th>Status</th>
                 </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
+              </thead>
+              <tbody>
+                {features.map(([name, value]) => (
+                  <tr key={name}>
+                    <td className="strong">{name}</td>
+                    <td>{metric(value.psi)}</td>
+                    <td>{metric(value.ks?.statistic)}</td>
+                    <td>{metric(value.ks?.p_value)}</td>
+                    <td>{metric(value.kl_divergence)}</td>
+                    <td>
+                      <Badge status={value.status} />
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+          <FeatureDriftChart features={features} />
+        </>
       ) : (
         <div className="empty">No comparable numeric features were available.</div>
       )}
@@ -407,6 +602,7 @@ function MonitoringWorkspace({
             </div>
           </section>
           <MonitoringPanel monitoring={current} />
+          <MonitoringHistoryChart history={history} />
           <section className="card">
             <div className="card-head">
               <h2>Monitoring history</h2>
@@ -598,8 +794,6 @@ export default function App() {
     if (view === "monitoring") loadMonitoring();
   }, [view, loadMonitoring]);
 
-  // Jobs are real backend state (derived from Project.check_requested_at +
-  // ActivityEvent history via GET /jobs) — no client-side simulation.
   const loadJobs = useCallback(async () => {
     try {
       const rows = await api.jobs();
@@ -623,7 +817,6 @@ export default function App() {
     if (view === "jobs") loadJobs();
   }, [view, loadJobs]);
 
-  // Poll so terminal Agent runs (and job status changes) update the UI automatically.
   useEffect(() => {
     const timer = window.setInterval(async () => {
       try {
@@ -689,8 +882,6 @@ export default function App() {
     setView("detail");
   };
 
-  // Dispatch a real backend trigger for the given operation. Returns true on
-  // success so callers can decide what else to do (e.g. refresh jobs).
   const dispatchOperation = async (targetModelId: string, operation: AgentOperation): Promise<boolean> => {
     try {
       switch (operation) {
@@ -1078,12 +1269,10 @@ export default function App() {
             </div>
           )}
 
-          {/* ---------------- Model Generator ---------------- */}
           {workspacePage === "generator" && (
             <ModelGenerator onBack={() => setView("models")} onModelCreated={handleGeneratedModelCreated} />
           )}
 
-          {/* ---------------- Versions ---------------- */}
           {workspacePage === "versions" && (
             <VersionsView
               models={models}
@@ -1093,13 +1282,10 @@ export default function App() {
             />
           )}
 
-          {/* ---------------- Jobs ---------------- */}
           {workspacePage === "jobs" && <JobsView models={models} jobs={jobs} onEnqueueJob={handleEnqueueJob} />}
 
-          {/* ---------------- Settings ---------------- */}
           {workspacePage === "settings" && <SettingsView settings={policySettings} onSave={setPolicySettings} />}
 
-          {/* ---------------- Dashboard ---------------- */}
           {workspacePage === "dashboard" && (
             <>
               <div className="page-head">
@@ -1123,7 +1309,6 @@ export default function App() {
             </>
           )}
 
-          {/* ---------------- Models ---------------- */}
           {workspacePage === "models" && (
             <>
               <div className="page-head">
@@ -1171,7 +1356,6 @@ export default function App() {
             </>
           )}
 
-          {/* ---------------- Monitoring ---------------- */}
           {workspacePage === "monitoring" && (
             <MonitoringWorkspace
               rows={monitoringRows}
@@ -1181,7 +1365,6 @@ export default function App() {
             />
           )}
 
-          {/* ---------------- Model details ---------------- */}
           {workspacePage === "detail" && !detail && (
             <section className="card">
               <div className="empty">No model selected.</div>
