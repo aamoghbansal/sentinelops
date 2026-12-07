@@ -598,16 +598,55 @@ export default function App() {
     if (view === "monitoring") loadMonitoring();
   }, [view, loadMonitoring]);
 
-  // Poll so terminal Agent runs update the UI automatically.
+  // Jobs are real backend state (derived from Project.check_requested_at +
+  // ActivityEvent history via GET /jobs) — no client-side simulation.
+  const loadJobs = useCallback(async () => {
+    try {
+      const rows = await api.jobs();
+      setJobs(
+        rows.map((j) => ({
+          job_id: j.job_id,
+          model_id: j.model_id,
+          model_name: j.model_name,
+          operation: j.operation,
+          status: j.status,
+          summary: j.summary,
+          created_at: j.created_at,
+        }))
+      );
+    } catch (e) {
+      setError(errMsg(e));
+    }
+  }, []);
+
+  useEffect(() => {
+    if (view === "jobs") loadJobs();
+  }, [view, loadJobs]);
+
+  // Poll so terminal Agent runs (and job status changes) update the UI automatically.
   useEffect(() => {
     const timer = window.setInterval(async () => {
       try {
         const list = await api.models();
         setModels((prev) => (JSON.stringify(prev) !== JSON.stringify(list) ? list : prev));
         const activeId = selectedIdRef.current;
-        if (!activeId) return;
-        const d = await api.model(activeId);
-        setDetail((prev) => (JSON.stringify(prev) !== JSON.stringify(d) ? d : prev));
+        if (activeId) {
+          const d = await api.model(activeId);
+          setDetail((prev) => (JSON.stringify(prev) !== JSON.stringify(d) ? d : prev));
+        }
+        const rows = await api.jobs();
+        setJobs((prev) => {
+          const mapped: JobRecord[] = rows.map((j) => ({
+            job_id: j.job_id,
+            model_id: j.model_id,
+            model_name: j.model_name,
+            operation: j.operation,
+            status: j.status,
+            summary: j.summary,
+            created_at: j.created_at,
+          }));
+          return JSON.stringify(prev) !== JSON.stringify(mapped) ? mapped : prev;
+        });
       } catch {
         // ignore polling network errors
       }
@@ -650,57 +689,42 @@ export default function App() {
     setView("detail");
   };
 
-  // Jobs have no real backend execution yet (see docs/CURRENT_SCOPE.md), so we
-  // simulate a realistic QUEUED -> RUNNING -> COMPLETED/FAILED lifecycle instead
-  // of leaving every job stuck at QUEUED forever.
-  const simulateJobProgress = (jobId: string) => {
-    setTimeout(() => {
-      setJobs((prev) =>
-        prev.map((j) => (j.job_id === jobId ? { ...j, status: "RUNNING" } : j))
-      );
-    }, 1200);
-    setTimeout(() => {
-      setJobs((prev) =>
-        prev.map((j) =>
-          j.job_id === jobId
-            ? {
-                ...j,
-                status: Math.random() < 0.9 ? "COMPLETED" : "FAILED",
-              }
-            : j
-        )
-      );
-    }, 3500);
+  // Dispatch a real backend trigger for the given operation. Returns true on
+  // success so callers can decide what else to do (e.g. refresh jobs).
+  const dispatchOperation = async (targetModelId: string, operation: AgentOperation): Promise<boolean> => {
+    try {
+      switch (operation) {
+        case "CHECK_MODEL":
+          await api.triggerCheck(targetModelId);
+          break;
+        case "RUN_MONITORING":
+          await api.triggerMonitoring(targetModelId);
+          break;
+        case "START_RETRAINING":
+          await api.triggerRetrain(targetModelId);
+          break;
+        default:
+          setError(`${operation} has no generic trigger — use the Versions page for a specific version.`);
+          return false;
+      }
+      if (targetModelId === selectedIdRef.current) {
+        setDetail(await api.model(targetModelId));
+      }
+      return true;
+    } catch (e) {
+      setError(errMsg(e));
+      return false;
+    }
   };
 
-  const handleEnqueueJob = (targetModelId: string, operation: AgentOperation) => {
-    const targetModel = models.find((m) => m.model_id === targetModelId);
-    const newJob: JobRecord = {
-      job_id: `job-${Date.now()}`,
-      model_id: targetModelId,
-      model_name: targetModel?.name ?? targetModelId,
-      operation,
-      status: "QUEUED",
-      summary: `Queued ${operation} for ${targetModel?.name ?? targetModelId}`,
-      created_at: new Date().toISOString(),
-    };
-    setJobs((prev) => [newJob, ...prev]);
-    simulateJobProgress(newJob.job_id);
+  const handleEnqueueJob = async (targetModelId: string, operation: AgentOperation) => {
+    const ok = await dispatchOperation(targetModelId, operation);
+    if (ok) await loadJobs();
   };
 
-  const handleCopilotAction = (targetModelId: string, operation: AgentOperation, reason: string) => {
-    const targetModel = models.find((m) => m.model_id === targetModelId);
-    const newJob: JobRecord = {
-      job_id: `job-${Date.now()}`,
-      model_id: targetModelId,
-      model_name: targetModel?.name ?? targetModelId,
-      operation,
-      status: "QUEUED",
-      summary: reason,
-      created_at: new Date().toISOString(),
-    };
-    setJobs((prev) => [newJob, ...prev]);
-    simulateJobProgress(newJob.job_id);
+  const handleCopilotAction = async (targetModelId: string, operation: AgentOperation, _reason: string) => {
+    const ok = await dispatchOperation(targetModelId, operation);
+    if (ok) await loadJobs();
   };
 
   const toVersionRecord = (v: BackendModelVersion): ModelVersionRecord => ({
@@ -916,18 +940,7 @@ export default function App() {
     setError("");
     try {
       setDetail(await api.triggerRetrain(activeId));
-      const targetModel = models.find((m) => m.model_id === activeId);
-      const newJob: JobRecord = {
-        job_id: `job-${Date.now()}`,
-        model_id: activeId,
-        model_name: targetModel?.name ?? activeId,
-        operation: "START_RETRAINING",
-        status: "QUEUED",
-        summary: `Retraining requested for ${targetModel?.name ?? activeId}`,
-        created_at: new Date().toISOString(),
-      };
-      setJobs((prev) => [newJob, ...prev]);
-      simulateJobProgress(newJob.job_id);
+      await loadJobs();
     } catch (e) {
       setError(errMsg(e));
     } finally {
