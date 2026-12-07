@@ -75,6 +75,16 @@ export type BackendModelVersion = {
   created_at: string;
 };
 
+export type BackendJob = {
+  job_id: string;
+  model_id: string;
+  model_name: string;
+  operation: "CHECK_MODEL" | "RUN_MONITORING" | "START_RETRAINING";
+  status: "QUEUED" | "COMPLETED" | "FAILED";
+  summary: string;
+  created_at: string;
+};
+
 export type Project = {
   id: number;
   model_id: string;
@@ -171,6 +181,7 @@ export const api = {
     request(`/models/${modelId}/versions/${versionId}/rollback`, { method: "POST" }),
   triggerRetrain: (modelId: string): Promise<ModelDetail> =>
     request(`/models/${modelId}/retrain/trigger`, { method: "POST" }),
+  jobs: (): Promise<BackendJob[]> => request("/jobs"),
   agentFilesUrl: (modelId: string, token: string): string =>
     `${API}/models/${modelId}/agent-files?token=${encodeURIComponent(token)}&api_url=${encodeURIComponent(API)}`,
   deleteModel: (modelId: string): Promise<{ model_id: string; deleted: boolean }> =>
