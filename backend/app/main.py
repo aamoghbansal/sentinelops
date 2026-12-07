@@ -819,19 +819,41 @@ def agent_model_retrain(
     return version_out(version, project)
 
 
-def _agent_source_dir() -> Path:
-    """Locate the agent source (package + pyproject.toml) to bundle into the download.
+AGENT_PYPROJECT = '''[project]
+name = "sentinelops-agent"
+version = "0.1.0"
+description = "SentinelOps local Agent"
+requires-python = ">=3.11"
+dependencies = [
+  "pandas>=2.2,<3",
+  "numpy>=2.0,<3",
+  "scipy>=1.14,<2",
+  "requests>=2.32,<3",
+  "scikit-learn>=1.5,<2",
+  "joblib>=1.4,<2",
+]
 
-    Prefers the repo's top-level `agent/` folder (always current in a full checkout);
-    falls back to the copy vendored in `app/agent_bundle/` (used when only `backend/`
-    is deployed, e.g. on Vercel). Keep the vendored copy in sync with
-    `python backend/sync_agent_bundle.py`.
+[project.scripts]
+sentinelops-agent = "sentinelops_agent.cli:main"
+'''
+
+
+def _agent_source_dir() -> Path:
+    """Return the folder that contains the `sentinelops_agent/` package to bundle.
+
+    Prefers the repo's top-level `agent/` folder; falls back to the copy in
+    `app/agent_bundle/` (needed when only `backend/` is deployed, e.g. on Vercel).
     """
     here = Path(__file__).resolve().parent
-    for candidate in (here.parent.parent / "agent", here / "agent_bundle"):
-        if (candidate / "pyproject.toml").is_file() and (candidate / "sentinelops_agent").is_dir():
+    candidates = (here.parent.parent / "agent", here / "agent_bundle")
+    for candidate in candidates:
+        if (candidate / "sentinelops_agent" / "cli.py").is_file():
             return candidate
-    raise HTTPException(500, "Agent source files are not available on this server.")
+    raise HTTPException(
+        500,
+        "Agent source files are not available on this server. Looked in: "
+        + ", ".join(str(c) for c in candidates),
+    )
 
 
 AGENT_RUN_SH = """#!/usr/bin/env bash
@@ -922,7 +944,8 @@ def download_agent_files(model_id: str, session: DbSession, token: str = "", api
         zf.writestr("run_agent.sh", AGENT_RUN_SH)
         zf.writestr("run_agent.bat", AGENT_RUN_BAT)
         zf.writestr("README.txt", readme)
-        zf.write(agent_dir / "pyproject.toml", "pyproject.toml")
+        pyproject = agent_dir / "pyproject.toml"
+        zf.writestr("pyproject.toml", pyproject.read_text(encoding="utf-8") if pyproject.is_file() else AGENT_PYPROJECT)
         for src in sorted((agent_dir / "sentinelops_agent").rglob("*.py")):
             zf.write(src, f"sentinelops_agent/{src.relative_to(agent_dir / 'sentinelops_agent').as_posix()}")
     buffer.seek(0)
