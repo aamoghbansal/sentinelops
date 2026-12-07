@@ -819,95 +819,6 @@ def agent_model_retrain(
     return version_out(version, project)
 
 
-AGENT_PYPROJECT = '''[project]
-name = "sentinelops-agent"
-version = "0.1.0"
-description = "SentinelOps local Agent"
-requires-python = ">=3.11"
-dependencies = [
-  "pandas>=2.2,<3",
-  "numpy>=2.0,<3",
-  "scipy>=1.14,<2",
-  "requests>=2.32,<3",
-  "scikit-learn>=1.5,<2",
-  "joblib>=1.4,<2",
-]
-
-[project.scripts]
-sentinelops-agent = "sentinelops_agent.cli:main"
-'''
-
-
-def _agent_source_dir() -> Path:
-    """Return the folder that contains the `sentinelops_agent/` package to bundle.
-
-    Prefers the repo's top-level `agent/` folder; falls back to the copy in
-    `app/agent_bundle/` (needed when only `backend/` is deployed, e.g. on Vercel).
-    """
-    here = Path(__file__).resolve().parent
-    candidates = (here.parent.parent / "agent", here / "agent_bundle")
-    for candidate in candidates:
-        if (candidate / "sentinelops_agent" / "cli.py").is_file():
-            return candidate
-    raise HTTPException(
-        500,
-        "Agent source files are not available on this server. Looked in: "
-        + ", ".join(str(c) for c in candidates),
-    )
-
-
-AGENT_RUN_SH = """#!/usr/bin/env bash
-# SentinelOps Agent launcher (macOS/Linux). First run creates a local .venv and installs the agent.
-set -e
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-cd "$SCRIPT_DIR"
-
-PY="$(command -v python3 || command -v python || true)"
-if [ -z "$PY" ]; then
-  echo "Python 3.11+ is required but was not found. Install it from https://www.python.org/downloads/" >&2
-  exit 1
-fi
-"$PY" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 11) else 1)' || {
-  echo "Python 3.11 or newer is required." >&2
-  exit 1
-}
-
-if [ ! -x ".venv/bin/sentinelops-agent" ]; then
-  echo "[setup] Creating virtual environment and installing the SentinelOps agent (first run only)..."
-  "$PY" -m venv .venv
-  .venv/bin/python -m pip install --upgrade pip
-  .venv/bin/python -m pip install .
-fi
-
-set -a
-. "$SCRIPT_DIR/.env"
-set +a
-exec .venv/bin/sentinelops-agent serve --api-url "$SENTINELOPS_API_URL" --model-id "$SENTINELOPS_MODEL_ID" --token "$SENTINELOPS_AGENT_TOKEN"
-"""
-
-AGENT_RUN_BAT = (
-    "@echo off\r\n"
-    "setlocal\r\n"
-    "cd /d \"%~dp0\"\r\n"
-    "set \"PY=\"\r\n"
-    "where py >nul 2>nul && set \"PY=py -3\"\r\n"
-    "if not defined PY where python >nul 2>nul && set \"PY=python\"\r\n"
-    "if not defined PY (\r\n"
-    "  echo Python 3.11+ is required but was not found. Install it from https://www.python.org/downloads/\r\n"
-    "  exit /b 1\r\n"
-    ")\r\n"
-    "if not exist \".venv\\Scripts\\sentinelops-agent.exe\" (\r\n"
-    "  echo [setup] Creating virtual environment and installing the SentinelOps agent - first run only...\r\n"
-    "  %PY% -m venv .venv || exit /b 1\r\n"
-    "  .venv\\Scripts\\python.exe -m pip install --upgrade pip || exit /b 1\r\n"
-    "  .venv\\Scripts\\python.exe -m pip install . || exit /b 1\r\n"
-    ")\r\n"
-    "for /f \"usebackq tokens=1* delims==\" %%A in (\".env\") do set \"%%A=%%B\"\r\n"
-    ".venv\\Scripts\\sentinelops-agent.exe serve --api-url \"%SENTINELOPS_API_URL%\" "
-    "--model-id \"%SENTINELOPS_MODEL_ID%\" --token \"%SENTINELOPS_AGENT_TOKEN%\"\r\n"
-)
-
-
 @app.get("/models/{model_id}/agent-files")
 def download_agent_files(model_id: str, session: DbSession, token: str = "", api_url: str = ""):
     project = get_project_by_model_id(session, model_id)
@@ -921,33 +832,39 @@ def download_agent_files(model_id: str, session: DbSession, token: str = "", api
         f"SENTINELOPS_MODEL_ID={project.model_id}\n"
         f"SENTINELOPS_AGENT_TOKEN={token}\n"
     )
+    run_sh = (
+        "#!/usr/bin/env bash\n"
+        "set -e\n"
+        "SCRIPT_DIR=\"$(cd \"$(dirname \"${BASH_SOURCE[0]}\")\" && pwd)\"\n"
+        "set -a\n"
+        ". \"$SCRIPT_DIR/.env\"\n"
+        "set +a\n"
+        "sentinelops-agent serve --api-url \"$SENTINELOPS_API_URL\" --model-id \"$SENTINELOPS_MODEL_ID\" "
+        "--token \"$SENTINELOPS_AGENT_TOKEN\"\n"
+    )
+    run_bat = (
+        "@echo off\r\n"
+        "for /f \"usebackq tokens=1,2 delims==\" %%A in (\"%~dp0.env\") do set %%A=%%B\r\n"
+        "sentinelops-agent serve --api-url %SENTINELOPS_API_URL% --model-id %SENTINELOPS_MODEL_ID% "
+        "--token %SENTINELOPS_AGENT_TOKEN%\r\n"
+    )
     readme = (
         f"SentinelOps Agent files for model: {project.name} ({project.model_id})\n\n"
-        "This folder is self-contained: it includes the agent source code, so nothing needs to be\n"
-        "downloaded separately. You only need Python 3.11 or newer installed.\n\n"
-        "1. Keep all files in this folder together (.env, run scripts, pyproject.toml, sentinelops_agent/).\n"
-        "2. Start the agent:\n"
+        "1. Install the agent once (if you haven't already): pip install sentinelops-agent\n"
+        "2. Keep this folder's files together (.env + run script).\n"
+        "3. Start it:\n"
         "   - macOS/Linux: bash run_agent.sh\n"
-        "   - Windows:     run_agent.bat\n"
-        "   The first run creates a local .venv and installs the dependencies (pandas, scikit-learn, etc.),\n"
-        "   which can take a few minutes. Later runs start immediately.\n"
-        "3. Leave the agent running; it handles model checks, monitoring and retraining requested\n"
-        "   from the dashboard.\n\n"
-        "This token is a secret credential for this model. Do not share this folder or commit it\n"
+        "   - Windows:     run_agent.bat\n\n"
+        "This token is a secret credential for this model. Do not share this folder or commit it "
         "to version control. If it leaks, rotate the credential from the dashboard.\n"
     )
 
-    agent_dir = _agent_source_dir()
     buffer = io.BytesIO()
     with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as zf:
         zf.writestr(".env", env_contents)
-        zf.writestr("run_agent.sh", AGENT_RUN_SH)
-        zf.writestr("run_agent.bat", AGENT_RUN_BAT)
+        zf.writestr("run_agent.sh", run_sh)
+        zf.writestr("run_agent.bat", run_bat)
         zf.writestr("README.txt", readme)
-        pyproject = agent_dir / "pyproject.toml"
-        zf.writestr("pyproject.toml", pyproject.read_text(encoding="utf-8") if pyproject.is_file() else AGENT_PYPROJECT)
-        for src in sorted((agent_dir / "sentinelops_agent").rglob("*.py")):
-            zf.write(src, f"sentinelops_agent/{src.relative_to(agent_dir / 'sentinelops_agent').as_posix()}")
     buffer.seek(0)
 
     filename = f"sentinelops-agent-{project.model_id[:8]}.zip"
