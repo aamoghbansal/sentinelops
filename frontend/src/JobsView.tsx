@@ -26,14 +26,11 @@ interface JobsViewProps {
   onEnqueueJob: (modelId: string, operation: AgentOperation) => void;
 }
 
-const ALLOW_LISTED_OPERATIONS: AgentOperation[] = [
-  "CHECK_MODEL",
-  "RUN_MONITORING",
-  "START_RETRAINING",
-  "EVALUATE_MODEL",
-  "DEPLOY_VERSION",
-  "ROLLBACK_VERSION",
-];
+// Only operations with a real, generic (no specific version/target needed)
+// backend trigger endpoint are dispatchable here. DEPLOY_VERSION and
+// ROLLBACK_VERSION act on one specific version and are handled from the
+// Versions page instead; EVALUATE_MODEL has no backend endpoint yet.
+const ALLOW_LISTED_OPERATIONS: AgentOperation[] = ["CHECK_MODEL", "RUN_MONITORING", "START_RETRAINING"];
 
 export default function JobsView({ models, jobs, onEnqueueJob }: JobsViewProps) {
   const [selectedModelId, setSelectedModelId] = useState<string>(models[0]?.model_id ?? "");
@@ -132,7 +129,13 @@ export default function JobsView({ models, jobs, onEnqueueJob }: JobsViewProps) 
                       <code>{job.operation}</code>
                     </td>
                     <td>
-                      <span className="badge blue">{job.status}</span>
+                      <span
+                        className={`badge ${
+                          job.status === "COMPLETED" ? "green" : job.status === "FAILED" ? "red" : "amber"
+                        }`}
+                      >
+                        {job.status}
+                      </span>
                     </td>
                     <td>{job.summary}</td>
                     <td>{new Date(job.created_at).toLocaleString()}</td>
