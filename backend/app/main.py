@@ -875,6 +875,99 @@ def download_agent_files(model_id: str, session: DbSession, token: str = "", api
     )
 
 
+PENDING_ACTION_TO_OPERATION = {
+    "model_check": "CHECK_MODEL",
+    "monitor_model": "RUN_MONITORING",
+    "retrain_model": "START_RETRAINING",
+}
+
+EVENT_KIND_TO_OPERATION = {
+    "model.check_completed": "CHECK_MODEL",
+    "monitoring.completed": "RUN_MONITORING",
+    "retrain.completed": "START_RETRAINING",
+    "agent.job_cancelled": None,  # resolved from the event message below
+}
+
+
+def _job_status_for_event(event: ActivityEvent) -> str:
+    if event.kind == "agent.job_cancelled":
+        return "FAILED"
+    if event.kind == "model.check_completed":
+        status = (event.details_json or {}).get("status", "")
+        return "COMPLETED" if status == "READY" else "FAILED"
+    return "COMPLETED"
+
+
+def _operation_for_event(event: ActivityEvent) -> str | None:
+    if event.kind == "agent.job_cancelled":
+        for action, op in PENDING_ACTION_TO_OPERATION.items():
+            if action in (event.message or ""):
+                return op
+        return None
+    return EVENT_KIND_TO_OPERATION.get(event.kind)
+
+
+@app.get("/jobs")
+def list_jobs(session: DbSession, limit: int = 100):
+    """Real, backend-backed job history: one row per pending Agent action plus
+    completed/cancelled jobs reconstructed from ActivityEvent history. No
+    client-side simulation involved."""
+    projects = {p.id: p for p in session.scalars(select(Project)).all()}
+    jobs: list[dict] = []
+
+    for project in projects.values():
+        if project.check_requested_at:
+            pending_action = project.metadata_json.get("pending_agent_action", "model_check")
+            operation = PENDING_ACTION_TO_OPERATION.get(pending_action, "CHECK_MODEL")
+            jobs.append(
+                {
+                    "job_id": f"pending-{project.id}",
+                    "model_id": project.model_id,
+                    "model_name": project.name,
+                    "operation": operation,
+                    "status": "QUEUED",
+                    "summary": (
+                        f"Waiting for the local Agent to pick up {operation} for {project.name}."
+                        if not project.agent_connected_at
+                        else f"Queued for the connected Agent: {operation} on {project.name}."
+                    ),
+                    "created_at": project.check_requested_at,
+                }
+            )
+
+    events = session.scalars(
+        select(ActivityEvent)
+        .where(
+            ActivityEvent.kind.in_(
+                ["model.check_completed", "monitoring.completed", "retrain.completed", "agent.job_cancelled"]
+            )
+        )
+        .order_by(ActivityEvent.id.desc())
+        .limit(limit)
+    ).all()
+    for event in events:
+        operation = _operation_for_event(event)
+        if operation is None:
+            continue
+        project = projects.get(event.project_id)
+        if project is None:
+            continue
+        jobs.append(
+            {
+                "job_id": f"event-{event.id}",
+                "model_id": project.model_id,
+                "model_name": project.name,
+                "operation": operation,
+                "status": _job_status_for_event(event),
+                "summary": event.message,
+                "created_at": event.created_at,
+            }
+        )
+
+    jobs.sort(key=lambda j: j["created_at"], reverse=True)
+    return jobs[:limit]
+
+
 @app.get("/projects")
 def list_projects(session: DbSession):
     rows = session.scalars(select(Project).order_by(Project.id)).all()
